@@ -1,0 +1,46 @@
+# Keeps the free-plan Supabase project from being paused for inactivity.
+#
+# Supabase pauses free projects after about a week of low database activity.
+# This job calls the `keepalive()` function from supabase/migrations/0003_keepalive.sql,
+# which writes one heartbeat row every two days.
+#
+# Setup (once):
+#   1. Run supabase/migrations/0003_keepalive.sql in the Supabase SQL Editor.
+#   2. GitHub repo → Settings → Secrets and variables → Actions → add:
+#        SUPABASE_URL       (same value as EXPO_PUBLIC_SUPABASE_URL)
+#        SUPABASE_ANON_KEY  (same value as EXPO_PUBLIC_SUPABASE_ANON_KEY)
+#   3. Actions tab → "Supabase keep-alive" → "Run workflow" to test it.
+#
+# Scheduled workflows only run from the default branch (main).
+
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: '23 5 */2 * *' # every other day at 05:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write heartbeat
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::Add the SUPABASE_URL and SUPABASE_ANON_KEY repository secrets."
+            exit 1
+          fi
+          curl --fail-with-body --silent --show-error \
+            --retry 3 --retry-delay 20 --retry-all-errors \
+            -X POST "${SUPABASE_URL%/}/rest/v1/rpc/keepalive" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{}'
+          echo
+          echo "Heartbeat written."
