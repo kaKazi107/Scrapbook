@@ -6,6 +6,36 @@
 
 ---
 
+## 0. Current Status & Next Session (read this first)
+
+**Where things stand (end of Dec 1 2026):**
+
+| Item | State |
+|---|---|
+| Keep-alive (`chore/supabase-keepalive`) | ✅ **Merged** into `main` (kaKazi107/Scrapbook#1). |
+| Supabase project | ✅ **Restored.** Migration `0003` has been run and the repo secrets are set. A manual `rpc/keepalive` call returned a fresh timestamp. |
+| PR1: sync reliability (`fix/sync-reliability`) | 🟡 **Pushed but not merged; no PR opened yet.** Contains the sync fixes, `SyncProvider`, Jest suite + CI, and this doc. The typecheck, all 8 tests, and the Android bundle pass locally. **Not yet tested on a phone.** |
+| PR2: sync v2 (migration `0004`) | ⏳ **Not started.** Planned for the next session (see §8, Phase 5, 5a-2). |
+
+**Start of next session, in order:**
+1. Open the PR for `fix/sync-reliability` → `main` (https://github.com/kaKazi107/Scrapbook/pull/new/fix/sync-reliability). Wait for CI to go green.
+2. Test it on a phone (Expo Go, `npm start`):
+   - Edit an existing entry, then check that Supabase still has **one** row for it.
+   - Change a day cover, close and reopen the app, and check that the cover sticks.
+   - Explore search should feel instant (no network per keystroke).
+   - Food/Place auto-fill only searches when you press the keyboard's search key.
+   - With the network off, Explore should show "Cloud Sync Failing" and saving should still work locally.
+3. Merge PR1, then `git checkout main; git pull`.
+4. Branch `feat/sync-v2` from the updated `main` and start PR2 (§8, Phase 5, 5a-2).
+   - Begin by turning the `it.todo` in `src/services/__tests__/sync.test.ts` (delete propagation) into a failing test.
+
+**Ground rules that keep this solid:**
+- Every change to sync (`src/services/db.ts` sync helpers, `src/services/cloud/sync.ts`) gets a scenario in `sync.test.ts`. Confirm that scenario fails on the old code before you fix it.
+- `npm run typecheck` and `npm test` must pass before you push; CI enforces both on PRs.
+- Supabase migrations are run by hand in the SQL Editor, in numeric order. Record each one in `supabase/README.md`.
+
+---
+
 ## 1. Executive Summary & Core Identity
 
 **Scrapbook** is an all-in-one personal media and memory-logging mobile app designed primarily for **Android** (with Expo/iOS compatibility). It operates as a visual calendar diary for logging five distinct activity categories:
@@ -353,8 +383,8 @@ Free-plan projects pause after ~1 week of low database activity. Symptoms: the p
   - Every screen loads all entries (`getEntriesForMonth` is unused).
 
 ### Phase 5: Trust (sync v2 + backup)
-- [x] **5a-1 / PR1, no server change** (`fix/sync-reliability`): duplicate-on-edit, cover revert, sync storms + single-flight, in-flight edits, account isolation, OSM submit-only search, Jest harness + CI. Details in §4 Stage B.1.
-- [x] **Keep-alive** (`chore/supabase-keepalive`): heartbeat migration `0003` + scheduled workflow. *Setup still needed:* restore the project, run `0003`, add `SUPABASE_URL` / `SUPABASE_ANON_KEY` repo secrets.
+- [x] **5a-1 / PR1, no server change** (`fix/sync-reliability`; pushed, awaiting phone test + merge): duplicate-on-edit, cover revert, sync storms + single-flight, in-flight edits, account isolation, OSM submit-only search, Jest harness + CI. Details in §4 Stage B.1.
+- [x] **Keep-alive** (`chore/supabase-keepalive`): heartbeat migration `0003` + scheduled workflow. Merged (#1). The project has been restored, `0003` run, repo secrets set, and the heartbeat verified on Dec 1 2026.
 - [ ] **5a-2 / PR2, migration `0004`:**
   - One UUID per entry, generated on the device (`expo-crypto`), used as both the local id and the cloud `id`. This retires the `local_id` mapping. Existing rows keep their ids; the cloud id comes from `remote_id`.
   - Server soft deletes (`deleted_at`) and a trigger that sets `updated_at = now()`. Pull only rows changed since a stored cursor (`updated_at > last_pulled_at`). This propagates deletes and removes the full-table pull.
