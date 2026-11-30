@@ -58,6 +58,7 @@ src/
     AddEditModal.tsx
     DayDetailModal.tsx
     MetadataSearchSheet.tsx
+    PhotoViewer.tsx
     auth/AuthForm.tsx
   config/
     env.ts             # Supabase env validation
@@ -66,6 +67,7 @@ src/
     theme.ts           # Colors, spacing, fonts
   contexts/
     auth-context.tsx   # Session state + sign out
+    sync-context.tsx   # When cloud sync runs (start, foreground, after writes)
   services/
     db.ts              # Schema + CRUD + search + sync helpers
     storage.ts         # Copies picked images into app document storage
@@ -77,8 +79,9 @@ src/
       tvmaze.ts        # TV shows search
       osm.ts           # Places & restaurants search (Nominatim)
     cloud/
-      sync.ts          # Push/pull local <-> Postgres
+      sync.ts          # Push/pull local <-> Postgres (one run at a time)
       storage.ts       # Photo upload/delete to Supabase Storage
+    __tests__/         # Sync tests (in-memory SQLite + fake Supabase)
   types/
     activity.ts        # Shared entry model
     metadata.ts        # Auto-fill result contract
@@ -121,16 +124,20 @@ fully local.
 ```bash
 npm start          # Start Metro / Expo dev server
 npm run android    # Start and open on Android
-npx tsc --noEmit   # Type-check the project
+npm run typecheck  # Type-check the project
+npm test           # Run the sync test suite
 npm run lint       # Lint (first run configures ESLint)
 ```
 
 ## Roadmap
 
-- **Phase 4 (done):** metadata auto-fill via iTunes (movies/music), TVMaze (TV),
-  and OpenStreetMap (food & places). Keyless, with `expo-image` disk-cached posters.
-- **Stage B (built, awaiting live credentials):** Supabase auth + Postgres sync +
-  Storage photo uploads. Remaining: edge-function search proxy with server-side
-  TMDB key.
-- **Later:** backup/export (JSON + photos), monthly recap cards, map view,
-  watchlist / want-to-go list
+The full, current roadmap lives in [`PROJECT_OVERVIEW.md` §8](./PROJECT_OVERVIEW.md#8-roadmap-revised-dec-1-2026).
+In short:
+
+- **Done:** local-first diary (Phases 1–3), metadata auto-fill (Phase 4), Supabase
+  auth + sync + photo storage (Stage B), sync reliability fixes + tests (Stage B.1).
+- **Phase 5, trust:** sync v2 (shared UUIDs, server soft deletes, incremental pull,
+  private photos), backup & export, sign-in that is truly optional.
+- **Phase 6, give memories back:** On This Day, monthly / yearly recap cards, map
+  view, TMDB metadata, an installable APK.
+- **Phase 7:** watchlist / want-to-go list, logging from the share sheet.

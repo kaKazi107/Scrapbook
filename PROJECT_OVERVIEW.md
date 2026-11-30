@@ -1,7 +1,7 @@
 # Scrapbook — Project Handoff & Architecture Overview
 
 > **Target Audience:** AI Coding Assistants / Developers picking up this codebase.
-> **Last Updated:** Sat Nov 21 2026
+> **Last Updated:** Tue Dec 1 2026
 > **Repository:** `https://github.com/kaKazi107/Scrapbook` (branch `main`)
 
 ---
@@ -29,7 +29,7 @@
 |---|---|---|
 | **Framework** | React Native + Expo (SDK 58) | Android-first cross-platform framework |
 | **Language** | TypeScript | Strict typing across components, services, and models |
-| **Navigation** | `expo-router` v4 | File-based routing with native bottom tabs (`(tabs)` group) and auth modal stack (`(auth)` group) |
+| **Navigation** | `expo-router` (SDK 58) | File-based routing with native bottom tabs (`(tabs)` group) and auth modal stack (`(auth)` group) |
 | **Local DB** | `expo-sqlite` (v15+) | On-device persistent cache, full CRUD, search queries, tombstones |
 | **Local Storage** | `expo-file-system` | Permanent document storage for camera/gallery photos (`entry-images/`) |
 | **Image Component**| `expo-image` | Disk-cached remote posters and local photo previews |
@@ -39,6 +39,8 @@
 | **Cloud Storage** | Supabase Storage (`entry-images` bucket) | Public read, owner-scoped write photo storage |
 | **State Storage** | `@react-native-async-storage/async-storage` | Session persistence for Supabase Auth |
 | **URL Polyfill** | `react-native-url-polyfill` | Required for Supabase Client in React Native |
+| **Tests** | Jest (`jest-expo`) + `sql.js` | Sync engine tests against in-memory SQLite and a fake Supabase server |
+| **CI** | GitHub Actions | `ci.yml` (typecheck + tests on every PR), `supabase-keepalive.yml` (heartbeat every other day) |
 
 ---
 
@@ -53,11 +55,16 @@ E:\project\opencode-project-folder\
 ├── PROJECT_OVERVIEW.md        # This AI Handoff Document
 ├── README.md                  # Human-facing user and setup guide
 │
+├── .github/workflows/
+│   ├── ci.yml                 # Typecheck + Jest on every PR and push to main
+│   └── supabase-keepalive.yml # Calls rpc/keepalive every other day so the free project never pauses
+│
 ├── supabase/
-│   ├── README.md              # Walkthrough for setting up Supabase backend
+│   ├── README.md              # Walkthrough for setting up Supabase backend (incl. restore + keep-alive)
 │   └── migrations/
 │       ├── 0001_init.sql      # Core tables (profiles, catalog_items, activity_entries), RLS, trigger, bucket
-│       └── 0002_photos.sql    # Migration adding `photos jsonb` array column to activity_entries
+│       ├── 0002_photos.sql    # Migration adding `photos jsonb` array column to activity_entries
+│       └── 0003_keepalive.sql # Single-row heartbeat table + keepalive() function for the keep-alive job
 │
 └── src/
     ├── app/
@@ -93,7 +100,8 @@ E:\project\opencode-project-folder\
     │   └── theme.ts                  # Light/Dark theme palettes and BottomTabInset
     │
     ├── contexts/
-    │   └── auth-context.tsx          # React Context providing session, user, loading, cloudEnabled, signOut
+    │   ├── auth-context.tsx          # React Context providing session, user, loading, cloudEnabled, signOut
+    │   └── sync-context.tsx          # SyncProvider: decides when sync runs; exposes dataVersion, requestSync, lastError
     │
     ├── services/
     │   ├── auth.ts                   # signUpWithEmail, signInWithEmail, signOut, error formatting
@@ -103,7 +111,11 @@ E:\project\opencode-project-folder\
     │   │
     │   ├── cloud/
     │   │   ├── storage.ts            # Upload/delete photos in Supabase `entry-images` bucket
-    │   │   └── sync.ts               # Bidirectional push/pull sync engine + tombstone deletion push
+    │   │   └── sync.ts               # Single-flight push/pull sync engine + tombstone deletion push
+    │   │
+    │   ├── __tests__/
+    │   │   ├── sync.test.ts          # Multi-device sync scenarios (run: npm test)
+    │   │   └── helpers/              # test-db.ts (sql.js SQLite), fake-supabase.ts (RLS + unique keys)
     │   │
     │   └── metadata/
     │       ├── index.ts              # Unified metadata search interface (timeout + routing)
@@ -143,7 +155,7 @@ E:\project\opencode-project-folder\
 - **Auth Gate:** Root layout (`src/app/_layout.tsx`) guards routes — unauthenticated users with active cloud credentials are directed to sign-in; local-only users bypass auth.
 - **SQLite Schema Evolution:** Added `remote_id` (TEXT), `user_id` (TEXT), `synced_at` (TEXT), `photos` (TEXT JSON array), and a `sync_deletions` tombstone table for local deletion tracking.
 - **Bidirectional Sync (`src/services/cloud/sync.ts`):**
-  - **Push:** Local unsynced entries (`synced_at IS NULL OR updated_at > synced_at`) are pushed via `upsert` on `(user_id, local_id)`.
+  - **Push:** Local unsynced entries (`synced_at IS NULL OR updated_at > synced_at`) are pushed via `upsert`: on the cloud `id` once the entry has one, otherwise on `(user_id, local_id)` (see Stage B.1).
   - **Photo Upload:** Local camera photos are automatically uploaded to the `entry-images` Supabase storage bucket (`/{user_id}/{timestamp}_{rand}.jpg`) and replaced with public HTTPS URLs in cloud payloads.
   - **Pull:** Remote entries fetched and merged into local SQLite via `upsertEntryFromRemote`.
   - **Tombstones:** Local deletions write to `sync_deletions`; the sync engine pushes cloud `DELETE` calls before syncing edits, preventing deleted rows from resurrecting during pull.
@@ -154,6 +166,20 @@ E:\project\opencode-project-folder\
   - `AddEditModal` features separate Cover (Replace/Camera) and Photos (Add photos/Shoot) controls.
   - `DayDetailModal` and `EntryCard` display thumbnail strips and photo count badges.
   - `PhotoViewer` component provides a full-screen, swipeable modal gallery.
+
+### Stage B.1: Sync Reliability + Keep-Alive (Dec 2026, branches `fix/sync-reliability` and `chore/supabase-keepalive`)
+A code review (Dec 1 2026) found that the sync layer could duplicate, revert, or resurrect memories. PR1 fixes the ones that need no server change:
+- **Duplicate-on-edit (critical):** entries pulled onto another device (or after a reinstall) got the local id `entry_<remoteId>`. Pushing an edit matched on `(user_id, local_id)`, found nothing, and inserted a duplicate cloud row. The next pull then hit a primary-key collision and sync failed on every run after that. Now pushes address the row by cloud `id` once known. Pulls pick a free local id if a device already holds that id from the old bug.
+- **Day cover reverted:** `setDayCover` and the cover reset in insert/update didn't bump `updated_at`, so the change was never pushed and the next pull restored the old cover. Every cover flip now bumps `updated_at` on the rows that actually change.
+- **Sync storms:** `useFocusEffect` re-runs whenever its callback identity changes. Explore synced on every search keystroke; Home reloaded (spinner flash) and synced on every day tap. Sync is now owned by `SyncProvider` (`src/contexts/sync-context.tsx`). It runs on sign-in/app start, on return to foreground, and ~1.5 s after writes. `syncNow` is single-flight: overlapping calls share a run and queue one more pass. Screens only read SQLite: they reload on focus and when `dataVersion` changes. The Home day sheet is derived from the loaded entries.
+- **Edits made during a push:** `markEntrySynced` only marks a row clean if `updated_at` still matches what was pushed. The pull skips rows whose server version this same sync just wrote, so an in-flight edit is neither lost nor marked synced.
+- **Pull reports real changes only:** rows not newer than the local `synced_at` are skipped, so screens no longer reload after every sync.
+- **Shared device:** entries owned by another account are never pushed into the signed-in user's cloud.
+- **Photos:** each local file uploads once per entry (the cover often equals photo #1). The uploaded URLs are written back locally after push (same end state as before, without relying on the pull). Removing a cover no longer deletes the file when it is still one of the entry's photos.
+- **Nominatim policy:** Food & Places search runs on submit, not as-you-type (OSM forbids client-side autocomplete).
+- **Visible failures:** Explore's cloud card shows "Cloud Sync Failing" when the last sync errored (e.g. Supabase paused).
+- **Tests + CI:** `src/services/__tests__/sync.test.ts` covers these scenarios with an in-memory SQLite and a fake Supabase that enforces the real unique keys and RLS. 7 of the 8 tests fail on the pre-fix code. `ci.yml` runs typecheck + tests on every PR.
+- **Keep-alive (separate branch):** free Supabase projects pause after ~1 week without database activity, and the hostname then stops resolving (this happened late Nov 2026). `0003_keepalive.sql` + `supabase-keepalive.yml` write a heartbeat row every other day. Setup steps are in `supabase/README.md` §5.
 
 ---
 
@@ -241,6 +267,8 @@ create table if not exists public.activity_entries (
 -- Storage Bucket: `entry-images` (public read, owner-folder scoped insert/update/delete)
 ```
 
+**`0003_keepalive.sql`:** `public.heartbeat` (single row, RLS on, no policies) plus `public.keepalive()` (security definer, executable by `anon`), which updates `pinged_at`. It is only called by the keep-alive workflow.
+
 ---
 
 ## 6. How to Run & Test the Project
@@ -261,7 +289,10 @@ create table if not exists public.activity_entries (
 npm install
 
 # Typecheck codebase
-npx tsc --noEmit
+npm run typecheck
+
+# Run the sync test suite (Jest + in-memory SQLite + fake Supabase)
+npm test
 
 # Run Expo Doctor health check
 npx expo-doctor
@@ -277,6 +308,9 @@ npx expo export --platform android
 - **Expo Go URL:** `exp://192.168.0.247:8081` (verify PC and phone are on the same Wi-Fi subnet).
 - **Clearing Cache Note:** Avoid creating temporary directories inside `.expo/export-check` while Metro is running, as Metro's `FallbackWatcher` on Windows may crash on malformed path resolution. Clean up using `Remove-Item -Recurse -Force .expo/export-check`.
 
+### Supabase Paused?
+Free-plan projects pause after ~1 week of low database activity. Symptoms: the project hostname no longer resolves, sign-in fails, and Explore shows "Cloud Sync Failing". Entries stay safe on the device. Fix: Supabase dashboard → project → **Restore project**. The keep-alive workflow prevents a repeat once its secrets are set (`supabase/README.md` §5).
+
 ---
 
 ## 7. Key Engineering Conventions & Decisions
@@ -289,21 +323,63 @@ npx expo export --platform android
    - When deleting an entry, local image files are cleaned up via `deleteImageFromLocalStorage()`.
 4. **Metadata Auto-Fill:** Designed behind a clean `MetadataSearchSheet` button trigger rather than inline dropdowns. Unified search response contract (`MetadataSearchResult`) maps provider-specific data into the shared model.
 5. **No Shell Chaining:** On Windows PowerShell, avoid `&&` operators in shell commands; run commands separately or separate with semicolons.
+6. **Sync Triggers Live in `SyncProvider`:** Screens never call `syncNow` directly. After a local write they call `requestSync()` (debounced). To pick up synced changes they include `dataVersion` in an effect's dependencies. Callbacks passed to `useFocusEffect` must stay stable: anything that changes per keystroke or per tap in their deps re-runs the effect.
+7. **Every Synced Field Change Bumps `updated_at`:** Any write that should reach other devices (including `is_cover` flips on *other* rows) must bump `updated_at`. Otherwise it never gets pushed and the next pull reverts it.
+8. **Sync Changes Need a Test:** Add a scenario to `src/services/__tests__/sync.test.ts` for any change to `db.ts` sync helpers or `cloud/sync.ts`. Run it against the old code to confirm it fails there.
+9. **TypeScript 6 Types:** `@types/*` packages are not loaded automatically. Test files opt in with `/// <reference types="jest" />` (and `node` for helpers) so app code doesn't see Node globals.
 
 ---
 
-## 8. Remaining Roadmap & Future Phases
+## 8. Roadmap (revised Dec 1 2026)
 
-### Immediate Refinements (Optional Backlog)
-- [ ] **Orphaned Photo Cleanup:** When editing an entry and replacing/removing photos, old local files currently remain on disk. Adding diffing against previous photo arrays during `updateEntry` would clean them up.
-- [ ] **Expo Deprecation Warning:** Replace `unstable_settings.initialRouteName` with `unstable_settings.anchor` in route layouts if warning recurs.
+**Guiding principle:** a memory diary's core promise is *"I will never lose this."* Trust comes before features. Once memories are safe, build the features that **give memories back** to the user.
 
-### Phase 5: Advanced Cloud & Media Proxy
-- [ ] **Edge Function Search Proxy:** Proxy metadata searches through Supabase Edge Functions with a server-side TMDB API key to replace public iTunes/TVMaze limits and unlock TMDB movie/TV metadata.
-- [ ] **Conflict Resolution:** Advanced multi-device conflict handling beyond last-write-wins.
+### Known Issues (still open after PR1)
+- **Deletes don't reach other devices.** Tombstones only push deletes from the phone to the cloud. A pull never removes local rows whose cloud row is gone. → PR2.
+- **Every sync downloads every cloud row.** No incremental cursor. → PR2.
+- **Device clocks decide last-write-wins.** `updated_at` is set by the client at push time. → PR2 (server trigger).
+- **Photos:**
+  - After sync, local photo paths are replaced by cloud URLs. Local files are left on disk unused and the photo needs the network (or the image cache) to show.
+  - Deleting an entry never deletes its cloud objects (`deleteImageFromCloud` is unused).
+  - Uploads that fail leave a device-local path in the cloud row.
+  - The bucket is public. → PR2.
+- **Sign-in is mandatory when Supabase is configured** (auth gate in `src/app/_layout.tsx`). If the backend is paused or unreachable and the user is signed out, they cannot reach their own local diary. → Phase 5c.
+- **Signing out leaves the previous account's entries on the device** (they are no longer pushed into the new account, but they are still visible). → Phase 5c.
+- **Every new entry takes the day cover** (`AddEditModal` defaults `isCover` to true, not only for the first entry of the day).
+- **Clean-up:**
+  - Save/delete handlers are duplicated in `index.tsx` and `explore.tsx`.
+  - Colors are hard-coded instead of coming from `constants/theme.ts`.
+  - Starter-template leftovers remain (`web-badge`, `hint-row`, `collapsible`, react/expo logos, `tutorial-web.png`).
+  - Every screen loads all entries (`getEntriesForMonth` is unused).
 
-### Phase 6: Insights & Feature Expansion
-- [ ] **Backup & Export:** Full JSON + photos zip export/import for local backups.
-- [ ] **Monthly Recap Cards:** Generated visual summary cards (e.g., "Nov 2026: 12 Movies, 4.2 Avg Rating").
-- [ ] **Map View:** Interactive map displaying geocoded Place and Restaurant entries.
-- [ ] **Watchlist / Want-to-Go List:** Separate light-weight list for unlogged items the user wants to experience.
+### Phase 5: Trust (sync v2 + backup)
+- [x] **5a-1 / PR1, no server change** (`fix/sync-reliability`): duplicate-on-edit, cover revert, sync storms + single-flight, in-flight edits, account isolation, OSM submit-only search, Jest harness + CI. Details in §4 Stage B.1.
+- [x] **Keep-alive** (`chore/supabase-keepalive`): heartbeat migration `0003` + scheduled workflow. *Setup still needed:* restore the project, run `0003`, add `SUPABASE_URL` / `SUPABASE_ANON_KEY` repo secrets.
+- [ ] **5a-2 / PR2, migration `0004`:**
+  - One UUID per entry, generated on the device (`expo-crypto`), used as both the local id and the cloud `id`. This retires the `local_id` mapping. Existing rows keep their ids; the cloud id comes from `remote_id`.
+  - Server soft deletes (`deleted_at`) and a trigger that sets `updated_at = now()`. Pull only rows changed since a stored cursor (`updated_at > last_pulled_at`). This propagates deletes and removes the full-table pull.
+  - Photo lifecycle: the local file stays the source of truth on the device it was taken on, with the cloud path stored alongside it. Never write device-local paths to the cloud. Delete cloud objects with the entry. Private bucket + signed URLs.
+  - Tests: turn the `it.todo` (delete propagation) into a real test; add tests for the cursor and offline retry.
+- [ ] **5b Backup & export:** zip of JSON + photos via the share sheet / Files, and import with merge. This is the only safety net for local-only users (phone lost = diary lost today).
+- [ ] **5c Truly optional account:**
+  - "Continue without account" on sign-in, and "Back up to cloud" from Explore later.
+  - On first sign-in, ask before merging this device's entries into the account.
+  - On sign-out, offer to keep or remove local data.
+  - Local mode keeps working when the backend is down.
+
+### Phase 6: Give Memories Back (delight)
+- [ ] **On This Day:** Home card resurfacing entries from the same date in past years. Cheap to build, high emotional value.
+- [ ] **Monthly / Year-in-Review recap cards:** shareable images (e.g. "Nov 2026: 12 movies, avg 4.2★, 5 new places").
+- [ ] **Map view:** places and restaurants filled from OpenStreetMap already store `lat` / `lon` in `metadata`.
+- [ ] **Better movie/TV metadata:** TMDB through a Supabase Edge Function proxy with a server-side key. It must work without sign-in, or local-only users lose auto-fill.
+- [ ] **Installable build:** EAS preview APK, so testing no longer depends on Expo Go.
+
+### Phase 7: Expand
+- [ ] **Watchlist / Want-to-go list:** planning mode, separate from the diary.
+- [ ] **Share-sheet logging:** share a Spotify / IMDb / Google Maps link into Scrapbook to pre-fill an entry. Lower logging friction drives retention.
+- [ ] Home-screen widget; more categories (books, games) if wanted.
+
+### Hygiene (alongside the phases)
+- [ ] ESLint config (`npx expo lint` once) + add it to CI.
+- [ ] Extract a shared `useEntries` data hook and replace hard-coded colors with theme tokens.
+- [ ] Remove starter-template leftovers.
