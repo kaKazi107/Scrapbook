@@ -6,6 +6,7 @@ import { SQLiteProvider } from 'expo-sqlite';
 
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import { AuthProvider, useAuth } from '@/contexts/auth-context';
+import { SyncProvider } from '@/contexts/sync-context';
 import { initDatabase } from '@/services/db';
 
 SplashScreen.preventAutoHideAsync();
@@ -58,10 +59,12 @@ export default function RootLayout() {
   return (
     <SQLiteProvider databaseName="activity_scrapbook.db" onInit={initDatabase}>
       <AuthProvider>
-        <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-          <AnimatedSplashOverlay />
-          <RootNavigator />
-        </ThemeProvider>
+        <SyncProvider>
+          <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
+            <AnimatedSplashOverlay />
+            <RootNavigator />
+          </ThemeProvider>
+        </SyncProvider>
       </AuthProvider>
     </SQLiteProvider>
   );

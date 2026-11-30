@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import {
   StyleSheet,
   View,
@@ -20,7 +20,6 @@ import { ActivityEntry, CategoryId, NewActivityEntry } from '@/types/activity';
 import { toLocalDateString } from '@/utils/date';
 import {
   getAllEntries,
-  getEntriesByDate,
   insertEntry,
   updateEntry,
   deleteEntry,
@@ -34,13 +33,12 @@ import { DayDetailModal } from '@/components/DayDetailModal';
 import { PhotoViewer } from '@/components/PhotoViewer';
 import { deleteImageFromLocalStorage } from '@/services/storage';
 import { BottomTabInset } from '@/constants/theme';
-import { useAuth } from '@/contexts/auth-context';
-import { syncNow } from '@/services/cloud/sync';
+import { useSync } from '@/contexts/sync-context';
 
 export default function HomeScreen() {
   const isDark = useColorScheme() === 'dark';
   const db = useSQLiteContext();
-  const { user } = useAuth();
+  const { dataVersion, requestSync } = useSync();
 
   const [viewMode, setViewMode] = useState<'calendar' | 'timeline'>('calendar');
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
@@ -55,7 +53,17 @@ export default function HomeScreen() {
 
   const [dayModalVisible, setDayModalVisible] = useState(false);
   const [selectedDayDateStr, setSelectedDayDateStr] = useState<string>('');
-  const [dayEntries, setDayEntries] = useState<ActivityEntry[]>([]);
+
+  // Derived from `entries`, so the day sheet refreshes whenever entries reload
+  // (after a save, delete, cover change, or a sync that changed data).
+  // Same order as before: day cover first, then newest first.
+  const dayEntries = useMemo(
+    () =>
+      entries
+        .filter((e) => e.loggedDate === selectedDayDateStr)
+        .sort((a, b) => Number(!!b.isCover) - Number(!!a.isCover)),
+    [entries, selectedDayDateStr]
+  );
 
   // Personal photo gallery
   const [viewerVisible, setViewerVisible] = useState(false);
@@ -69,9 +77,10 @@ export default function HomeScreen() {
     setViewerVisible(true);
   };
 
+  // `loading` starts true and is only cleared here: later reloads refresh the
+  // data in place instead of swapping the calendar for a spinner.
   const loadData = useCallback(async () => {
     try {
-      setLoading(true);
       const data = await getAllEntries(db);
       setEntries(data);
     } catch (err: any) {
@@ -81,25 +90,18 @@ export default function HomeScreen() {
     }
   }, [db]);
 
-  /** Pushes/pulls cloud changes, then refreshes local UI if anything moved. */
-  const syncInBackground = useCallback(async () => {
-    if (!user?.id) return;
-    const result = await syncNow(db, user.id);
-    if (!result.error && (result.pushed > 0 || result.pulled > 0 || result.deleted > 0)) {
-      await loadData();
-      if (dayModalVisible && selectedDayDateStr) {
-        const refreshed = await getEntriesByDate(db, selectedDayDateStr);
-        setDayEntries(refreshed);
-      }
-    }
-  }, [db, user?.id, loadData, dayModalVisible, selectedDayDateStr]);
-
+  // Reload local data when the tab gains focus (the other tab may have changed it).
+  // Cloud sync is owned by SyncProvider, not by screen focus.
   useFocusEffect(
     useCallback(() => {
       loadData();
-      syncInBackground();
-    }, [loadData, syncInBackground])
+    }, [loadData])
   );
+
+  // Reload after a background sync changed local data.
+  useEffect(() => {
+    if (dataVersion > 0) loadData();
+  }, [dataVersion, loadData]);
 
   // Filtered entries for timeline
   const filteredEntries = entries.filter((e) => {
@@ -108,11 +110,9 @@ export default function HomeScreen() {
   });
 
   // Handle Day Selection on Calendar
-  const handleSelectDate = async (dateStr: string) => {
+  const handleSelectDate = (dateStr: string) => {
     Haptics.selectionAsync().catch(() => {});
     setSelectedDayDateStr(dateStr);
-    const dayData = await getEntriesByDate(db, dateStr);
-    setDayEntries(dayData);
     setDayModalVisible(true);
   };
 
@@ -138,8 +138,13 @@ export default function HomeScreen() {
       const previousImageUri = editingEntry.imageUri;
       await updateEntry(db, editingEntry.id, payload);
 
-      // Delete stale local image if it was replaced or removed
-      if (previousImageUri && previousImageUri !== payload.imageUri) {
+      // Delete the stale local cover if it was replaced or removed, unless it
+      // is still one of the entry's photos (the cover falls back to photo #1).
+      if (
+        previousImageUri &&
+        previousImageUri !== payload.imageUri &&
+        !payload.photos?.includes(previousImageUri)
+      ) {
         await deleteImageFromLocalStorage(previousImageUri);
       }
     } else {
@@ -147,11 +152,7 @@ export default function HomeScreen() {
     }
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
     await loadData();
-    if (dayModalVisible && selectedDayDateStr) {
-      const updatedDayData = await getEntriesByDate(db, selectedDayDateStr);
-      setDayEntries(updatedDayData);
-    }
-    syncInBackground();
+    requestSync();
   };
 
   // Handle Delete Entry
@@ -168,22 +169,17 @@ export default function HomeScreen() {
       }
       await deleteEntry(db, entry.id);
       await loadData();
-      if (dayModalVisible && selectedDayDateStr) {
-        const updatedDayData = await getEntriesByDate(db, selectedDayDateStr);
-        setDayEntries(updatedDayData);
-      }
-      syncInBackground();
+      requestSync();
     } catch (err: any) {
       Alert.alert('Error', 'Failed to delete memory.');
     }
   };
 
-  // Handle Set Cover
+  // Handle Set Cover (now synced: the cover change bumps updated_at)
   const handleSetCover = async (dateStr: string, entryId: string) => {
     await setDayCover(db, dateStr, entryId);
     await loadData();
-    const updatedDayData = await getEntriesByDate(db, dateStr);
-    setDayEntries(updatedDayData);
+    requestSync();
   };
 
   return (

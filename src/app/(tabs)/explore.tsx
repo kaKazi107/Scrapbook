@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   StyleSheet,
   View,
@@ -25,12 +25,14 @@ import { AddEditModal } from '@/components/AddEditModal';
 import { deleteImageFromLocalStorage } from '@/services/storage';
 import { BottomTabInset } from '@/constants/theme';
 import { useAuth } from '@/contexts/auth-context';
-import { syncNow } from '@/services/cloud/sync';
+import { useSync } from '@/contexts/sync-context';
 
 export default function ExploreScreen() {
   const isDark = useColorScheme() === 'dark';
   const db = useSQLiteContext();
   const { user, cloudEnabled, signOut } = useAuth();
+  const { dataVersion, requestSync, lastError: syncError } = useSync();
+  const syncFailing = cloudEnabled && !!user && !!syncError;
 
   const [query, setQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<CategoryId | 'all'>('all');
@@ -58,27 +60,40 @@ export default function ExploreScreen() {
     try {
       const results = await searchEntries(db, query, selectedCategory, minRating);
       setSearchResults(results);
-      const all = await getAllEntries(db);
-      setAllEntries(all);
     } catch (err: any) {
       console.error('Error running search:', err);
     }
   }, [db, query, selectedCategory, minRating]);
 
-  const syncInBackground = useCallback(async () => {
-    if (!user?.id) return;
-    const result = await syncNow(db, user.id);
-    if (!result.error && (result.pushed > 0 || result.pulled > 0 || result.deleted > 0)) {
-      await runSearch();
+  const loadStats = useCallback(async () => {
+    try {
+      setAllEntries(await getAllEntries(db));
+    } catch (err: any) {
+      console.error('Error loading entries:', err);
     }
-  }, [db, user?.id, runSearch]);
+  }, [db]);
 
+  const reload = useCallback(async () => {
+    await Promise.all([runSearch(), loadStats()]);
+  }, [runSearch, loadStats]);
+
+  // Bumped each time the tab gains focus, so the effects below re-read SQLite
+  // (the Home tab may have changed data). Cloud sync is owned by SyncProvider.
+  const [focusCount, setFocusCount] = useState(0);
   useFocusEffect(
     useCallback(() => {
-      runSearch();
-      syncInBackground();
-    }, [runSearch, syncInBackground])
+      setFocusCount((n) => n + 1);
+    }, [])
   );
+
+  // Search re-runs as the query / filters change: local SQLite only, no network.
+  useEffect(() => {
+    runSearch();
+  }, [runSearch, focusCount, dataVersion]);
+
+  useEffect(() => {
+    loadStats();
+  }, [loadStats, focusCount, dataVersion]);
 
   const handleSignOut = () => {
     Alert.alert(
@@ -113,8 +128,8 @@ export default function ExploreScreen() {
             }
           }
           await deleteEntry(db, entry.id);
-          await runSearch();
-          syncInBackground();
+          await reload();
+          requestSync();
         },
       },
     ]);
@@ -322,23 +337,47 @@ export default function ExploreScreen() {
               ]}
             >
               <Ionicons
-                name={cloudEnabled ? (user ? 'cloud-done' : 'cloud-offline-outline') : 'phone-portrait-outline'}
+                name={
+                  syncFailing
+                    ? 'cloud-offline'
+                    : cloudEnabled
+                      ? user
+                        ? 'cloud-done'
+                        : 'cloud-offline-outline'
+                      : 'phone-portrait-outline'
+                }
                 size={22}
-                color={cloudEnabled && user ? '#10B981' : isDark ? '#9CA3AF' : '#6B7280'}
+                color={
+                  syncFailing
+                    ? '#F59E0B'
+                    : cloudEnabled && user
+                      ? '#10B981'
+                      : isDark
+                        ? '#9CA3AF'
+                        : '#6B7280'
+                }
               />
               <View style={{ flex: 1 }}>
                 <Text style={[styles.breakdownTitle, { color: isDark ? '#F9FAFB' : '#111827' }]}>
-                  {cloudEnabled ? (user ? 'Cloud Sync On' : 'Cloud Sync Off') : 'Local Only'}
+                  {syncFailing
+                    ? 'Cloud Sync Failing'
+                    : cloudEnabled
+                      ? user
+                        ? 'Cloud Sync On'
+                        : 'Cloud Sync Off'
+                      : 'Local Only'}
                 </Text>
                 <Text
                   style={{ color: isDark ? '#9CA3AF' : '#6B7280', fontSize: 12, lineHeight: 16 }}
                   numberOfLines={2}
                 >
-                  {cloudEnabled
-                    ? user
-                      ? `Synced as ${user.email ?? 'signed-in user'}`
-                      : 'Sign in to sync across devices'
-                    : 'Add Supabase credentials in .env.local to enable cloud sync'}
+                  {syncFailing
+                    ? 'Saved on this device. Will retry when the server is reachable.'
+                    : cloudEnabled
+                      ? user
+                        ? `Synced as ${user.email ?? 'signed-in user'}`
+                        : 'Sign in to sync across devices'
+                      : 'Add Supabase credentials in .env.local to enable cloud sync'}
                 </Text>
               </View>
             </View>
@@ -387,11 +426,16 @@ export default function ExploreScreen() {
           if (editingEntry) {
             const previousImageUri = editingEntry.imageUri;
             await updateEntry(db, editingEntry.id, payload);
-            if (previousImageUri && previousImageUri !== payload.imageUri) {
+            // Keep the file if it is still one of the entry's photos (cover fallback).
+            if (
+              previousImageUri &&
+              previousImageUri !== payload.imageUri &&
+              !payload.photos?.includes(previousImageUri)
+            ) {
               await deleteImageFromLocalStorage(previousImageUri);
             }
-            await runSearch();
-            syncInBackground();
+            await reload();
+            requestSync();
           }
         }}
       />
