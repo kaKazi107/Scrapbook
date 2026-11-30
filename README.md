@@ -94,8 +94,9 @@ supabase/
 Cloud sync is off until you connect a Supabase project; without it the app runs
 fully local.
 
-1. Create a Supabase project and run `supabase/migrations/0001_init.sql` in the
-   SQL editor. Full walkthrough: [`supabase/README.md`](./supabase/README.md).
+1. Create a Supabase project and run the files in `supabase/migrations/` in order
+   (`0001`, `0002`, `0003`) in the SQL editor. Full walkthrough:
+   [`supabase/README.md`](./supabase/README.md).
 2. Copy `.env.example` to `.env.local` and fill in your **Project URL** and
    **anon public** key.
 3. Restart Metro (`Ctrl+C`, then `npm start`). The app will now show the sign-in
