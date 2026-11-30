@@ -13,8 +13,11 @@ import { uploadImageToCloud, isRemoteImageUri } from '@/services/cloud/storage';
 import type { ActivityEntry } from '@/types/activity';
 
 export interface SyncSummary {
+  /** Local entries pushed to the cloud. */
   pushed: number;
+  /** Remote entries that were inserted or changed locally (unchanged rows don't count). */
   pulled: number;
+  /** Cloud rows deleted for local deletions. */
   deleted: number;
   error: string | null;
   skippedReason?: string;
@@ -31,6 +34,10 @@ function toRemotePayload(
   photoUrls: string[]
 ) {
   return {
+    // Once an entry has a cloud row, always address that row by its id. Matching
+    // on local_id alone breaks for entries pulled onto another device (their
+    // local id differs from the one stored in the cloud) and created duplicates.
+    ...(entry.remoteId ? { id: entry.remoteId } : {}),
     user_id: userId,
     local_id: entry.id,
     category: entry.category,
@@ -72,37 +79,45 @@ function fromRemoteRow(row: any): RemoteEntryInput {
   };
 }
 
+/** Cloud row id → the server `updated_at` of the version this sync just wrote. */
+type PushedVersions = Map<string, string>;
+
 /** Pushes local unsynced entries to Supabase. */
-async function pushLocalEntries(db: SQLiteDatabase, userId: string): Promise<number> {
+async function pushLocalEntries(
+  db: SQLiteDatabase,
+  userId: string,
+  pushedVersions: PushedVersions
+): Promise<number> {
   if (!supabase) return 0;
 
-  const pending = await getEntriesForSync(db);
+  const pending = await getEntriesForSync(db, userId);
   let pushed = 0;
 
   for (const entry of pending) {
-    // Upload local camera/gallery photos once, then reference the public URL.
+    // Upload each local file once per entry (the cover often is the first photo).
+    const uploads = new Map<string, string | null>();
+    const toCloudUrl = async (uri: string): Promise<string | null> => {
+      if (isRemoteImageUri(uri)) return uri;
+      if (!uploads.has(uri)) uploads.set(uri, await uploadImageToCloud(uri, userId));
+      return uploads.get(uri) ?? null;
+    };
+
     let imageUrl: string | null = entry.imageUri ?? null;
-    if (entry.imageUri && !isRemoteImageUri(entry.imageUri)) {
-      const uploaded = await uploadImageToCloud(entry.imageUri, userId);
-      if (uploaded) imageUrl = uploaded;
+    if (entry.imageUri) {
+      imageUrl = (await toCloudUrl(entry.imageUri)) ?? entry.imageUri;
     }
 
     const photoUrls: string[] = [];
     for (const photo of entry.photos ?? []) {
-      if (isRemoteImageUri(photo)) {
-        photoUrls.push(photo);
-      } else {
-        const uploaded = await uploadImageToCloud(photo, userId);
-        // Keep the local path as-is if the upload failed; it retries next sync.
-        photoUrls.push(uploaded ?? photo);
-      }
+      // Keep the local path as-is if the upload failed; it retries next sync.
+      photoUrls.push((await toCloudUrl(photo)) ?? photo);
     }
 
     const payload = toRemotePayload(entry, userId, imageUrl, photoUrls);
 
     const { data, error } = await supabase
       .from('activity_entries')
-      .upsert(payload, { onConflict: 'user_id,local_id' })
+      .upsert(payload, { onConflict: entry.remoteId ? 'id' : 'user_id,local_id' })
       .select('id, updated_at')
       .single();
 
@@ -111,7 +126,11 @@ async function pushLocalEntries(db: SQLiteDatabase, userId: string): Promise<num
       throw new Error(`Push failed for "${entry.title}": ${error.message}`);
     }
 
-    await markEntrySynced(db, entry.id, data.id, userId, data.updated_at);
+    await markEntrySynced(db, entry.id, data.id, userId, data.updated_at, entry.updatedAt, {
+      imageUri: imageUrl,
+      photos: photoUrls,
+    });
+    pushedVersions.set(data.id, data.updated_at);
     pushed += 1;
   }
 
@@ -143,7 +162,10 @@ async function pushDeletions(db: SQLiteDatabase): Promise<number> {
 }
 
 /** Pulls the user's remote entries and merges them into local SQLite. */
-async function pullRemoteEntries(db: SQLiteDatabase): Promise<number> {
+async function pullRemoteEntries(
+  db: SQLiteDatabase,
+  pushedVersions: PushedVersions
+): Promise<number> {
   if (!supabase) return 0;
 
   const { data, error } = await supabase
@@ -160,35 +182,25 @@ async function pullRemoteEntries(db: SQLiteDatabase): Promise<number> {
     (await getPendingDeletions(db)).map((d) => d.remoteId)
   );
 
-  let pulled = 0;
+  let changed = 0;
   for (const row of data ?? []) {
     if (tombstoned.has(row.id)) continue;
-    await upsertEntryFromRemote(db, fromRemoteRow(row));
-    pulled += 1;
+    // Our own write from this sync: local is the same or newer (edited while the
+    // push was in flight). Applying it would overwrite that newer local edit.
+    if (pushedVersions.get(row.id) === row.updated_at) continue;
+    const result = await upsertEntryFromRemote(db, fromRemoteRow(row));
+    if (result !== 'unchanged') changed += 1;
   }
 
-  return pulled;
+  return changed;
 }
 
-/**
- * Bidirectional sync: push local changes first (so local edits win), then pull
- * remote entries and merge. Safe to call frequently (e.g. on app focus).
- */
-export async function syncNow(
-  db: SQLiteDatabase,
-  userId: string | undefined
-): Promise<SyncSummary> {
-  if (!isCloudReady()) {
-    return { pushed: 0, pulled: 0, deleted: 0, error: null, skippedReason: 'Cloud not configured' };
-  }
-  if (!userId) {
-    return { pushed: 0, pulled: 0, deleted: 0, error: null, skippedReason: 'Not signed in' };
-  }
-
+async function runSyncOnce(db: SQLiteDatabase, userId: string): Promise<SyncSummary> {
   try {
+    const pushedVersions: PushedVersions = new Map();
     const deleted = await pushDeletions(db);
-    const pushed = await pushLocalEntries(db, userId);
-    const pulled = await pullRemoteEntries(db);
+    const pushed = await pushLocalEntries(db, userId, pushedVersions);
+    const pulled = await pullRemoteEntries(db, pushedVersions);
     if (__DEV__ && (pushed || pulled || deleted)) {
       console.log(`[sync] pushed=${pushed} pulled=${pulled} deleted=${deleted}`);
     }
@@ -198,4 +210,66 @@ export async function syncNow(
     console.warn('[sync] failed:', message);
     return { pushed: 0, pulled: 0, deleted: 0, error: message };
   }
+}
+
+// Only one sync runs at a time. Calls made while one is running don't start a
+// parallel run (which would upload the same photos twice); they schedule one
+// more pass after the current one and share its result.
+let inFlight: Promise<SyncSummary> | null = null;
+let rerunRequested = false;
+
+/**
+ * Bidirectional sync: push local deletions and changes first (so local edits
+ * win), then pull remote entries and merge. Safe to call often.
+ */
+export function syncNow(
+  db: SQLiteDatabase,
+  userId: string | undefined
+): Promise<SyncSummary> {
+  if (!isCloudReady()) {
+    return Promise.resolve({
+      pushed: 0,
+      pulled: 0,
+      deleted: 0,
+      error: null,
+      skippedReason: 'Cloud not configured',
+    });
+  }
+  if (!userId) {
+    return Promise.resolve({
+      pushed: 0,
+      pulled: 0,
+      deleted: 0,
+      error: null,
+      skippedReason: 'Not signed in',
+    });
+  }
+
+  if (inFlight) {
+    rerunRequested = true;
+    return inFlight;
+  }
+
+  inFlight = (async () => {
+    const total: SyncSummary = { pushed: 0, pulled: 0, deleted: 0, error: null };
+    try {
+      do {
+        rerunRequested = false;
+        const pass = await runSyncOnce(db, userId);
+        total.pushed += pass.pushed;
+        total.pulled += pass.pulled;
+        total.deleted += pass.deleted;
+        if (pass.error) {
+          // Don't retry in a loop against a failing server; the next trigger will.
+          total.error = pass.error;
+          break;
+        }
+      } while (rerunRequested);
+      return total;
+    } finally {
+      inFlight = null;
+    }
+  })();
+
+  return inFlight;
 }

@@ -147,6 +147,26 @@ export async function getEntriesForMonth(db: SQLiteDatabase, yearMonthStr: strin
   return rows.map(mapRowToEntry);
 }
 
+/**
+ * Unsets the day cover on every other entry of `loggedDate`.
+ *
+ * Only rows whose flag actually flips are touched, and their `updated_at` is
+ * bumped so the change is pushed to the cloud. Without the bump the next pull
+ * would restore the old cover.
+ */
+async function clearOtherCovers(
+  db: SQLiteDatabase,
+  loggedDate: string,
+  keepId: string,
+  now: string
+): Promise<void> {
+  await db.runAsync(
+    `UPDATE activity_entries SET is_cover = 0, updated_at = ?
+     WHERE logged_date = ? AND is_cover = 1 AND id != ?`,
+    [now, loggedDate, keepId]
+  );
+}
+
 export async function insertEntry(db: SQLiteDatabase, entry: NewActivityEntry): Promise<ActivityEntry> {
   const id = `entry_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const now = new Date().toISOString();
@@ -159,7 +179,7 @@ export async function insertEntry(db: SQLiteDatabase, entry: NewActivityEntry): 
 
   // If this entry is cover, reset existing covers for this date
   if (entry.isCover) {
-    await db.runAsync(`UPDATE activity_entries SET is_cover = 0 WHERE logged_date = ?`, [entry.loggedDate]);
+    await clearOtherCovers(db, entry.loggedDate, id, now);
   }
 
   await db.runAsync(
@@ -208,7 +228,7 @@ export async function updateEntry(db: SQLiteDatabase, id: string, entry: Partial
   };
 
   if (entry.isCover && updated.loggedDate) {
-    await db.runAsync(`UPDATE activity_entries SET is_cover = 0 WHERE logged_date = ?`, [updated.loggedDate]);
+    await clearOtherCovers(db, updated.loggedDate, id, updated.updatedAt);
   }
 
   const metadataStr = updated.metadata ? JSON.stringify(updated.metadata) : null;
@@ -273,8 +293,12 @@ export async function deleteEntry(db: SQLiteDatabase, id: string): Promise<void>
 }
 
 export async function setDayCover(db: SQLiteDatabase, loggedDate: string, entryId: string): Promise<void> {
-  await db.runAsync(`UPDATE activity_entries SET is_cover = 0 WHERE logged_date = ?`, [loggedDate]);
-  await db.runAsync(`UPDATE activity_entries SET is_cover = 1 WHERE id = ?`, [entryId]);
+  const now = new Date().toISOString();
+  await clearOtherCovers(db, loggedDate, entryId, now);
+  await db.runAsync(
+    `UPDATE activity_entries SET is_cover = 1, updated_at = ? WHERE id = ? AND is_cover = 0`,
+    [now, entryId]
+  );
 }
 
 export async function searchEntries(
@@ -312,31 +336,69 @@ export async function searchEntries(
 // Stage B: cloud sync helpers
 // ---------------------------------------------------------------------------
 
-/** Entries that are new or edited since their last successful sync. */
-export async function getEntriesForSync(db: SQLiteDatabase): Promise<ActivityEntry[]> {
+/**
+ * Entries that are new or edited since their last successful sync.
+ *
+ * Rows that belong to a different account (left on the device by an earlier
+ * sign-in) are never pushed into the current user's cloud.
+ */
+export async function getEntriesForSync(
+  db: SQLiteDatabase,
+  userId: string
+): Promise<ActivityEntry[]> {
   const rows = await db.getAllAsync<RawDbRow>(
     `SELECT * FROM activity_entries
-     WHERE synced_at IS NULL OR updated_at > synced_at
-     ORDER BY updated_at ASC`
+     WHERE (synced_at IS NULL OR updated_at > synced_at)
+       AND (user_id IS NULL OR user_id = ?)
+     ORDER BY updated_at ASC`,
+    [userId]
   );
   return rows.map(mapRowToEntry);
 }
 
-/** Marks a local entry as synced to its remote counterpart. */
+export interface SyncedMedia {
+  /** Cover URL as pushed to the cloud (local files replaced by uploaded URLs). */
+  imageUri: string | null;
+  /** Photo URLs as pushed to the cloud. */
+  photos: string[];
+}
+
+/**
+ * Links a local entry to its cloud row after a successful push.
+ *
+ * `pushedUpdatedAt` is the `updated_at` the entry had when it was read for the
+ * push. If the user edited the entry while the push was in flight, the row is
+ * linked but stays dirty, so the newer edit goes out on the next sync instead
+ * of being silently marked as synced.
+ */
 export async function markEntrySynced(
   db: SQLiteDatabase,
   localId: string,
   remoteId: string,
   userId: string,
-  syncedAt: string
+  syncedAt: string,
+  pushedUpdatedAt: string,
+  media: SyncedMedia
 ): Promise<void> {
+  await db.runAsync(
+    `UPDATE activity_entries SET remote_id = ?, user_id = ? WHERE id = ?`,
+    [remoteId, userId, localId]
+  );
+
   // Align updated_at with the server timestamp. Otherwise a phone clock that
   // runs ahead of the server would make every row look "dirty" forever.
   await db.runAsync(
     `UPDATE activity_entries
-     SET remote_id = ?, user_id = ?, synced_at = ?, updated_at = ?
-     WHERE id = ?`,
-    [remoteId, userId, syncedAt, syncedAt, localId]
+     SET synced_at = ?, updated_at = ?, image_uri = ?, photos = ?
+     WHERE id = ? AND updated_at = ?`,
+    [
+      syncedAt,
+      syncedAt,
+      media.imageUri,
+      media.photos.length > 0 ? JSON.stringify(media.photos) : null,
+      localId,
+      pushedUpdatedAt,
+    ]
   );
 }
 
@@ -382,15 +444,24 @@ export interface RemoteEntryInput {
   updatedAt: string;
 }
 
+export type RemoteMergeResult = 'inserted' | 'updated' | 'unchanged';
+
 /**
  * Inserts or updates a local row from a remote entry pulled during sync.
- * Local rows that were edited after the remote copy are left untouched so the
- * next push wins (simple last-write-wins reconciliation).
+ *
+ * - Remote rows no newer than the last sync of the local copy are skipped, so a
+ *   pull only reports (and applies) real changes.
+ * - Local rows with unsynced edits newer than the remote copy are left alone so
+ *   the next push wins (simple last-write-wins reconciliation).
+ *
+ * `synced_at` and the remote `updated_at` are both server-issued strings in the
+ * same format, so comparing them as strings orders them correctly. Moving
+ * `updated_at` to the server clock is planned (see PROJECT_OVERVIEW.md).
  */
 export async function upsertEntryFromRemote(
   db: SQLiteDatabase,
   remote: RemoteEntryInput
-): Promise<void> {
+): Promise<RemoteMergeResult> {
   const metadataStr = remote.metadata ? JSON.stringify(remote.metadata) : null;
   const photos = remote.photos && remote.photos.length > 0 ? remote.photos : undefined;
   const photosStr = photos ? JSON.stringify(photos) : null;
@@ -402,9 +473,14 @@ export async function upsertEntryFromRemote(
 
   if (existing.length > 0) {
     const local = existing[0];
+    // Nothing new on the server since this row was last synced.
+    if (local.synced_at && remote.updatedAt <= local.synced_at) {
+      return 'unchanged';
+    }
     // Local has unsynced edits that are newer than the remote copy -> keep local.
-    if (local.synced_at && local.updated_at > remote.updatedAt) {
-      return;
+    const locallyDirty = !local.synced_at || local.updated_at > local.synced_at;
+    if (locallyDirty && local.updated_at > remote.updatedAt) {
+      return 'unchanged';
     }
 
     await db.runAsync(
@@ -433,10 +509,21 @@ export async function upsertEntryFromRemote(
         remote.remoteId,
       ]
     );
-    return;
+    return 'updated';
   }
 
-  const localId = `entry_${remote.remoteId}`;
+  // A device hit by the old duplicate-on-edit bug can already hold a row with
+  // this id that now points at a different cloud row. Pick a free id instead of
+  // failing on the primary key, which would block every sync after it.
+  let localId = `entry_${remote.remoteId}`;
+  const taken = await db.getAllAsync<{ id: string }>(
+    `SELECT id FROM activity_entries WHERE id = ?`,
+    [localId]
+  );
+  if (taken.length > 0) {
+    localId = `${localId}_${Math.random().toString(36).substring(2, 8)}`;
+  }
+
   await db.runAsync(
     `INSERT INTO activity_entries (
       id, category, title, subtitle, logged_date, logged_time, rating, note,
@@ -465,4 +552,5 @@ export async function upsertEntryFromRemote(
       remote.updatedAt,
     ]
   );
+  return 'inserted';
 }

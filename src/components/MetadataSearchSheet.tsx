@@ -39,16 +39,25 @@ export function MetadataSearchSheet({
   const insets = useSafeAreaInsets();
   const categoryDef = CATEGORIES[category];
 
+  // OpenStreetMap's Nominatim policy forbids search-as-you-type (autocomplete)
+  // against its public server, so food & places only search on submit.
+  // https://operations.osmfoundation.org/policies/nominatim/
+  const searchOnSubmitOnly = category === 'restaurant' || category === 'place';
+
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<MetadataSearchResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  // The term the current results belong to. With search-on-submit, the typed
+  // query can differ, and "no matches" should only show after a real search.
+  const [searchedTerm, setSearchedTerm] = useState('');
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const performSearch = useCallback(
     async (searchTerm: string) => {
+      setSearchedTerm(searchTerm.trim());
       if (!searchTerm.trim()) {
         setResults([]);
         setLoading(false);
@@ -91,6 +100,7 @@ export function MetadataSearchSheet({
       }
     } else {
       setQuery('');
+      setSearchedTerm('');
       setResults([]);
       setErrorMsg(null);
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
@@ -105,11 +115,20 @@ export function MetadataSearchSheet({
       clearTimeout(debounceTimerRef.current);
     }
 
-    const debounceDelay = category === 'restaurant' || category === 'place' ? 600 : 400;
+    if (searchOnSubmitOnly) {
+      // Clearing the box clears results; otherwise wait for the search key.
+      if (!text.trim()) performSearch('');
+      return;
+    }
 
     debounceTimerRef.current = setTimeout(() => {
       performSearch(text);
-    }, debounceDelay);
+    }, 400);
+  };
+
+  const handleSubmit = () => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    performSearch(query);
   };
 
   const renderSourceLabel = (source: string) => {
@@ -173,10 +192,15 @@ export function MetadataSearchSheet({
             <Ionicons name="search" size={18} color={isDark ? '#9CA3AF' : '#6B7280'} />
             <TextInput
               style={[styles.searchInput, { color: isDark ? '#F9FAFB' : '#111827' }]}
-              placeholder={`Search ${categoryDef.label.toLowerCase()} to auto-fill...`}
+              placeholder={
+                searchOnSubmitOnly
+                  ? 'Type a name, then tap search on the keyboard'
+                  : `Search ${categoryDef.label.toLowerCase()} to auto-fill...`
+              }
               placeholderTextColor={isDark ? '#6B7280' : '#9CA3AF'}
               value={query}
               onChangeText={handleQueryChange}
+              onSubmitEditing={handleSubmit}
               autoFocus
               returnKeyType="search"
               clearButtonMode="while-editing"
@@ -282,7 +306,7 @@ export function MetadataSearchSheet({
                 </TouchableOpacity>
               )}
               ListEmptyComponent={
-                !loading && query.trim().length > 0 ? (
+                !loading && searchedTerm.length > 0 ? (
                   <View style={styles.emptyContainer}>
                     <Ionicons name="search-outline" size={36} color={isDark ? '#4B5563' : '#9CA3AF'} />
                     <Text style={[styles.emptyText, { color: isDark ? '#9CA3AF' : '#6B7280' }]}>
@@ -293,7 +317,9 @@ export function MetadataSearchSheet({
                   <View style={styles.emptyContainer}>
                     <Ionicons name="sparkles-outline" size={36} color={isDark ? '#4B5563' : '#D1D5DB'} />
                     <Text style={[styles.emptyText, { color: isDark ? '#9CA3AF' : '#6B7280' }]}>
-                      Type a title or place name to auto-fill details, posters, and credits.
+                      {searchOnSubmitOnly
+                        ? 'Type a place name, then tap search to auto-fill the location.'
+                        : 'Type a title to auto-fill details, posters, and credits.'}
                     </Text>
                   </View>
                 )
